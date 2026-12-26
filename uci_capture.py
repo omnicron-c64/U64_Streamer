@@ -1,6 +1,7 @@
 """Ultimate 64 UDP viewer and recorder with runtime VPL palette tracking."""
 
 import argparse
+from collections import deque
 from functools import lru_cache
 from fractions import Fraction
 from ftplib import FTP
@@ -13,6 +14,7 @@ import struct
 import tempfile
 import threading
 import time
+import types
 from urllib.parse import urlencode
 from uuid import uuid4
 import webbrowser
@@ -69,6 +71,10 @@ def start_streams(args, host=None):
             connection.request("PUT", f"/v1/streams/{stream}:start?" + urlencode({"ip": f"{local_ip}:{port}"}), headers=headers)
             response = connection.getresponse()
             body = response.read()
+            if response.status == 404:
+                raise RuntimeError("the REST API is off. K-Core: F2, Network, Ultimate REST API, Enabled")
+            if response.status == 403:
+                raise RuntimeError("the device wants its network password, or it is wrong")
             if response.status != 200:
                 raise RuntimeError(f"{stream} stream returned HTTP {response.status}")
             errors = json.loads(body).get("errors", [])
@@ -76,6 +82,79 @@ def start_streams(args, host=None):
                 raise RuntimeError(str(errors))
         finally:
             connection.close()
+    # The K-Core Fusion 64 also sends its colors. Other devices refuse this.
+    connection = http.client.HTTPConnection(host, timeout=3)
+    try:
+        headers = {"X-Password": args.password} if args.password else {}
+        connection.request("PUT", "/v1/streams/palette:start?" + urlencode({"ip": f"{local_ip}:{args.palette_port}"}), headers=headers)
+        connection.getresponse().read()
+    except (OSError, http.client.HTTPException):
+        pass
+    finally:
+        connection.close()
+
+
+def parse_palette_packet(packet):
+    """K-Core palette packet: (frame, part, parts, [(first line, 16 x RGB)]) or None."""
+    if len(packet) < 12 or packet[:3] != b"KP\x01":
+        return None
+    part, parts, count = packet[3:6]
+    if not 1 <= count <= 28 or part >= parts or len(packet) != 12 + count * 50:
+        return None
+    frame = struct.unpack_from("<H", packet, 6)[0]
+    entries = []
+    for offset in range(12, len(packet), 50):
+        line = struct.unpack_from("<H", packet, offset)[0]
+        if line >= 312:
+            return None
+        entries.append((line, np.frombuffer(packet, np.uint8, 48, offset + 2).reshape(16, 3)))
+    return frame, part, parts, entries
+
+
+def line_palettes(entries):
+    """The 16 colors of each of 312 lines; every entry applies until the next one."""
+    lines = np.empty((312, 16, 3), dtype=np.uint8)
+    for first, colors in sorted(entries, key=lambda entry: entry[0]):
+        lines[first:] = colors
+    return lines
+
+
+KCORE_SAMPLE_RATE = 48000  # the K-Core Fusion 64's sound, PAL and NTSC
+
+
+class AudioClock:
+    """Keeps recorded sound in step with the arrival times of its packets.
+
+    Packets come in bursts, so one late packet means nothing. Only when all
+    packets of the last 0.3 seconds are off by more than 0.1 seconds, sound was
+    lost (or the clocks have drifted apart) and the position is corrected."""
+
+    def __init__(self, sample_rate):
+        self.rate = sample_rate
+        self.cursor = None
+        self.lags = deque()
+
+    def place(self, seconds, samples):
+        """Returns (samples of silence to insert first, samples to leave out)."""
+        now = round(seconds * self.rate)
+        if self.cursor is None:
+            self.cursor = max(0, now)
+        lag = now - self.cursor
+        self.lags.append((now, lag))
+        while now - self.lags[0][0] > self.rate * 0.3:
+            self.lags.popleft()
+        silence = skip = 0
+        if len(self.lags) >= 20 and now - self.lags[0][0] > self.rate * 0.2:
+            least = min(item[1] for item in self.lags)
+            most = max(item[1] for item in self.lags)
+            if least > self.rate * 0.1:
+                silence = least
+            elif most < -self.rate * 0.1:
+                skip = min(samples, -most)
+            if silence or skip:
+                self.lags.clear()
+        self.cursor += silence + samples - skip
+        return silence, skip
 
 
 class Recorder:
@@ -118,7 +197,7 @@ class Recorder:
             self.error = "Recording could not keep up with incoming data"
 
     def run(self):
-        audio_cursor = 0
+        audio_clock = AudioClock(self.sample_rate)
         last_video_pts = -1
         try:
             while True:
@@ -139,14 +218,15 @@ class Recorder:
                     last_video_pts = frame.pts
                     stream = self.video
                 else:
-                    if not audio_cursor:
-                        audio_cursor = max(0, round((timestamp - self.origin) * self.sample_rate))
+                    silence, skip = audio_clock.place(timestamp - self.origin, len(data) // 4)
+                    data = bytes(silence * 4) + data[skip * 4:]
+                    if not data:
+                        continue
                     samples = np.frombuffer(data, dtype="<i2").reshape(1, -1)
                     frame = av.AudioFrame.from_ndarray(samples, format="s16", layout="stereo")
                     frame.sample_rate = self.sample_rate
-                    frame.pts = audio_cursor
+                    frame.pts = audio_clock.cursor - len(data) // 4
                     frame.time_base = Fraction(1, self.sample_rate)
-                    audio_cursor += len(data) // 4
                     stream = self.audio
                 for packet in stream.encode(frame):
                     self.container.mux(packet)
@@ -181,6 +261,8 @@ class Receiver:
         self.palette_generation = 0
         self.palette_interval = args.palette_interval
         self.palette_wakeup = threading.Event()
+        self.stream_palettes = deque(maxlen=8)  # (frame number, colors of each line)
+        self.stream_palette_time = 0
         self.frame = None
         self.recorder = None
         self.frames = 0
@@ -197,9 +279,19 @@ class Receiver:
             sock.bind(("", port))
             sock.settimeout(0.3)
             self.sockets.append(sock)
+        self.palette_socket = None
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.bind(("", args.palette_port))
+            sock.settimeout(0.3)
+            self.palette_socket = sock
+            self.sockets.append(sock)
+        except OSError:
+            sock.close()  # only the K-Core Fusion 64 uses it
         for function, arguments in ((self.video_loop, (self.sockets[0],)),
                                     (self.audio_loop, (self.sockets[1],)),
-                                    (self.palette_loop, ())):
+                                    (self.palette_loop, ()),
+                                    (self.stream_palette_loop, (self.palette_socket,))):
             worker = threading.Thread(target=function, args=arguments, daemon=True)
             worker.start()
             self.threads.append(worker)
@@ -219,6 +311,50 @@ class Receiver:
                     self.network_error = str(error)
                 return
 
+    def stream_palette_active(self):
+        # Repeated once a second, so silence means that nobody sends them any more.
+        return time.monotonic() - self.stream_palette_time < 5
+
+    def stream_palette_loop(self, sock):
+        if sock is None:
+            return
+        pending = {}
+        pending_frame = None
+        for packet in self.packets(sock):
+            parsed = parse_palette_packet(packet)
+            if parsed is None:
+                continue
+            frame, part, parts, entries = parsed
+            if frame != pending_frame:
+                pending_frame = frame
+                pending = {}
+            pending[part] = entries
+            if len(pending) < parts:
+                continue
+            entries = [entry for number in sorted(pending) for entry in pending[number]]
+            pending = {}
+            if min(entry[0] for entry in entries) != 0:
+                continue
+            colors = line_palettes(entries)
+            with self.lock:
+                if not self.stream_palettes or not np.array_equal(self.stream_palettes[-1][1], colors):
+                    self.palette_changes += 1
+                self.stream_palettes.append((frame, colors))
+                self.stream_palette_time = time.monotonic()
+                self.palette_status = "Palette from the stream" + (
+                    f" ({len(entries)} palettes in the picture)" if len(entries) > 1 else "")
+
+    def colorize(self, number, pixels):
+        """RGB picture; the lock is held."""
+        if self.stream_palettes and self.stream_palette_active():
+            colors = self.stream_palettes[0][1]
+            for frame, candidate in self.stream_palettes:
+                if (number - frame) & 65535 < 32768:
+                    colors = candidate
+            height = len(pixels)
+            return colors[np.arange(height)[:, None], pixels]
+        return self.palette[pixels]
+
     def palette_loop(self):
         while not self.stop.is_set():
             self.palette_wakeup.clear()
@@ -231,7 +367,7 @@ class Receiver:
                 self.palette_wakeup.wait()
                 continue
             started = time.monotonic()
-            if self.host:
+            if self.host and not self.stream_palette_active():
                 try:
                     with FTP(self.host, timeout=2) as ftp:
                         ftp.login(self.args.ftp_user, self.args.password)
@@ -281,6 +417,7 @@ class Receiver:
 
     def video_loop(self, sock):
         frame_id = None
+        old = 0
         startup_fragment = False
         pixels = np.zeros((312, 384), dtype=np.uint8)
         lines = set()
@@ -294,9 +431,18 @@ class Receiver:
             if line + count > 312 or len(packet) != 12 + width * count // 2:
                 continue
             if frame_id != number:
+                restarted = False
                 if frame_id is not None and ((number - frame_id) & 65535) > 32768:
-                    continue
-                startup_fragment = frame_id is None and line != 0
+                    # Late packets, or a device that was started again from 0?
+                    old += 1
+                    if old < 200:
+                        continue
+                    restarted = True
+                    with self.lock:
+                        while len(self.stream_palettes) > 1:
+                            self.stream_palettes.popleft()
+                old = 0
+                startup_fragment = (frame_id is None or restarted) and line != 0
                 frame_id = number
                 lines.clear()
             packed = np.frombuffer(packet, dtype=np.uint8, offset=12)
@@ -313,7 +459,7 @@ class Receiver:
                     continue
                 timestamp = time.monotonic()
                 with self.lock:
-                    rgb = self.palette[pixels[:height]]
+                    rgb = self.colorize(number, pixels[:height])
                     self.frame = rgb
                     self.frames += 1
                     if self.recorder:
@@ -321,6 +467,7 @@ class Receiver:
 
     def audio_loop(self, sock):
         previous = None
+        old = 0
         pending = bytearray()
         for packet in self.packets(sock):
             if len(packet) != 770:
@@ -328,7 +475,13 @@ class Receiver:
             sequence = struct.unpack_from("<H", packet)[0]
             missing = 0 if previous is None else (sequence - previous - 1) & 65535
             if missing > 32768:
-                continue
+                # A few late packets, or a stream that was started again from 0?
+                old += 1
+                if old < 20:
+                    continue
+                missing = 0
+                pending.clear()
+            old = 0
             # A large jump indicates the stream restarted. Avoid allocating a long silence.
             if missing > 250:
                 missing = 0
@@ -534,6 +687,35 @@ def scanline_overlay(size, source_height, opacity):
 def self_test():
     tk.Tcl().eval("info patchlevel")
     scanline_overlay((768, 544), 272, 64)
+    first, second = bytes(range(48)), bytes(range(100, 148))
+    packet = b"KP\x01" + bytes((0, 1, 2)) + struct.pack("<HHH", 7, 0, 2) + struct.pack("<H", 0) + first + struct.pack("<H", 100) + second
+    colors = line_palettes(parse_palette_packet(packet)[3])
+    if colors[99].tobytes() != first or colors[100].tobytes() != second or parse_palette_packet(packet[:-1]) is not None:
+        raise RuntimeError("Palette packet test failed")
+    # Sound: 60 s with bursts, of which 1 s is lost, stays in step and is changed once.
+    audio_clock = AudioClock(48000)
+    changes = []
+    for index in range(15000):
+        if 5000 <= index < 5250:
+            continue
+        arrival = (index // 5 * 5 + 5) * 192 / 48000
+        silence, skip = audio_clock.place(arrival, 192)
+        if silence or skip:
+            changes.append((silence, skip))
+    if len(changes) != 1 or abs(changes[0][0] - 48000) > 1920 or abs(audio_clock.cursor - 60 * 48000) > 2880:
+        raise RuntimeError(f"Sound timing test failed: {changes}, {audio_clock.cursor}")
+    # Streams that start again from 0 are followed.
+    receiver = types.SimpleNamespace(lock=threading.Lock(), recorder=None, audio_missing=0, audio_packets=0,
+                                     audio_queue=queue.Queue(), frames=0, dropped_frames=0,
+                                     stream_palettes=deque(), colorize=lambda number, pixels: pixels)
+    sound = [struct.pack("<H", number) + bytes(768) for number in [16000, 16001, *range(100)]]
+    receiver.packets = lambda source: source
+    Receiver.audio_loop(receiver, sound)
+    picture = [struct.pack("<HHHHBBH", 0, number, line | (0x8000 if line == 268 else 0), 384, 4, 4, 0) + bytes(768)
+               for number in [9000, *range(10)] for line in range(0, 272, 4)]
+    Receiver.video_loop(receiver, picture)
+    if receiver.audio_packets != 83 or receiver.audio_missing or receiver.frames != 8:
+        raise RuntimeError(f"Stream restart test failed: {receiver.audio_packets}, {receiver.frames}")
     with tempfile.TemporaryDirectory() as folder:
         for extension in ("mp4", "mkv"):
             path = Path(folder) / f"capture.{extension}"
@@ -565,6 +747,8 @@ def main():
     parser.add_argument("--password", action="store_true", help="Prompt for network password")
     parser.add_argument("--video-port", type=int, default=11000)
     parser.add_argument("--audio-port", type=int, default=11001)
+    parser.add_argument("--palette-port", type=int, default=11003,
+                        help="UDP port for the K-Core Fusion 64's palette stream")
     parser.add_argument("--ntsc", action="store_true", help="Use NTSC audio clock")
     parser.add_argument("--start-streams", action="store_true", help="Start video and audio via REST on launch")
     parser.add_argument("--output-dir", type=Path, help="Directory for recordings")
@@ -705,7 +889,8 @@ def main():
                             filename = reserve_recording_path(output_dir, output_name, output_format)
                             preset, opacity = SCANLINE_PRESETS[recording_scanline_preset]
                             recorder = Recorder(filename, frame.shape[0], 60 if args.ntsc else 50,
-                                                sample_rate, scanline_opacity=opacity)
+                                                KCORE_SAMPLE_RATE if receiver.stream_palette_active() else sample_rate,
+                                                scanline_opacity=opacity)
                             with receiver.lock:
                                 receiver.recorder = recorder
                             message = f"Recording to {filename.name} | Scanlines {preset}"
@@ -718,6 +903,15 @@ def main():
                             message = "Recording failed: " + str(error)
                     else:
                         message = "Wait for video before recording"
+            if channel and receiver.stream_palette_active() and pygame.mixer.get_init()[0] != KCORE_SAMPLE_RATE:
+                pygame.mixer.quit()
+                try:
+                    pygame.mixer.init(KCORE_SAMPLE_RATE, -16, 2, 1024)
+                    channel = pygame.mixer.Channel(0)
+                    channel.set_volume(0 if muted else 1)
+                except pygame.error as error:
+                    channel = None
+                    message = "Sound output failed: " + str(error)
             if channel and channel.get_queue() is None:
                 try:
                     sound = pygame.mixer.Sound(buffer=receiver.audio_queue.get_nowait())

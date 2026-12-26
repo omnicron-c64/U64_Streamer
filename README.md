@@ -7,13 +7,18 @@ recorded frames. Preview and recording use the standard C64 palette until the
 first valid VPL is loaded. The app retains the last valid palette during file
 transfer failures.
 
+With a K-Core Fusion 64 (3.24 or later) the colors come with the stream. On the
+C64, set **F2, Network, Ultimate REST API** to Enabled. Then the app starts the palette stream on UDP port 11003 by itself, and
+palettes that change within a picture are shown and recorded line by line. No
+VPL file is needed, and polling pauses while palette packets arrive.
+
 ## Run on Windows
 
 Extract the Windows x64 ZIP and open `UCI-Capture.exe` from the extracted
 folder. The ZIP includes Python and its dependencies. For a source checkout,
 open `Launch.bat` to install dependencies into `.venv` and launch the app.
 
-Close any other app using UDP ports 11000 and 11001. Enter the Ultimate 64
+Close any other app using UDP ports 11000 and 11001 (and 11003 with a K-Core). Enter the Ultimate 64
 address or hostname in the connection dialog. If streams are already running,
 enter `auto` to listen for them. Select NTSC if your device uses NTSC timing.
 If Windows asks, allow the app to receive traffic on your local network.
@@ -71,14 +76,17 @@ For direct startup, pass `--host YOUR_DEVICE_IP --start-streams`.
 Use `--ntsc` for NTSC audio timing, `--password` for a password prompt,
 `--palette /Temp/current.vpl` to change the file, `--palette-interval` to set the
 polling interval in seconds, and `--video-port` or
-`--audio-port` to change UDP ports. Without `--start-streams`, start streams from
+`--audio-port` to change UDP ports (`--palette-port` for the K-Core's palettes). Without `--start-streams`, start streams from
 the Elite menu or press S. `--host auto` learns the source from incoming packets
 when streams are already running. Streams continue after the viewer exits.
 Use `--output-dir PATH` and `--format mp4|mkv` to set recording output on launch.
 
 PAL and NTSC raw 4-bit video packets are supported. Incomplete frames are skipped.
 Small audio packet gaps are filled with silence. PAL audio uses 47983 Hz and NTSC
-uses 47940 Hz according to the Ultimate data-stream specification.
+uses 47940 Hz according to the Ultimate data-stream specification. The K-Core's
+48000 Hz is recognized by its palette stream. Recorded sound follows the arrival
+times: if a longer stretch is lost, silence takes its place, so that picture and
+sound stay together. Streams that start again are picked up within a second.
 
 ## Build release archives
 
